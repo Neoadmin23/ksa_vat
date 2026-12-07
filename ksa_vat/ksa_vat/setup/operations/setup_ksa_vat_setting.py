@@ -212,26 +212,75 @@ def set_zatca_tax_category(tax_template, tax_category):
 
 
 def get_default_tax_account(company, company_abbr):
-    account = frappe.db.get_value('Account', {
+    # Resolve the "Duties and Taxes" group account (account_number is only
+    # populated on the "Standard with Numbers" chart, so fall back to name).
+    group_account = frappe.db.get_value('Account', {
         'company': company,
         'account_number': '2300',
         'account_name': 'Duties and Taxes'
     }, 'name')
 
-    if account:
-        return account
+    if not group_account:
+        group_account = frappe.db.get_value('Account', {
+            'company': company,
+            'account_name': 'Duties and Taxes'
+        }, 'name')
 
-    account = frappe.db.get_value('Account', {
+    if not group_account:
+        group_account = frappe.db.get_value('Account', {
+            'name': ['like', f'%Duties and Taxes%{company_abbr}'],
+            'is_group': 1
+        }, 'name')
+
+    if not group_account:
+        return None
+
+    # "Duties and Taxes" is a group account, which cannot be used as a tax_type
+    # in an Item Tax Template. Prefer an existing leaf account under it whose
+    # type is acceptable for an Item Tax Template.
+    allowed_types = ['Tax', 'Chargeable', 'Income Account', 'Expense Account',
+                    'Expenses Included In Valuation']
+    leaf_accounts = frappe.get_all('Account', filters={
         'company': company,
-        'account_name': 'Duties and Taxes'
-    }, 'name')
+        'parent_account': group_account,
+        'is_group': 0
+    }, fields=['name', 'account_type'])
+    for la in leaf_accounts:
+        if la.account_type in allowed_types:
+            return la.name
 
-    if account:
-        return account
-
-    return frappe.db.get_value('Account', {
-        'name': ['like', f'%Duties and Taxes%{company_abbr}']
+    # Fall back to a "VAT" account created earlier under this group (even if
+    # its type needs correcting).
+    vat_account = frappe.db.get_value('Account', {
+        'company': company,
+        'parent_account': group_account,
+        'account_name': 'VAT',
+        'is_group': 0
     }, 'name')
+    if vat_account:
+        # Ensure it has an acceptable type.
+        frappe.db.set_value('Account', vat_account, 'account_type', 'Tax')
+        return vat_account
+
+    # No leaf account exists (e.g. on the plain "Standard" chart): create one.
+    group_root_type, _ = frappe.db.get_value(
+        'Account', group_account, ['root_type', 'account_type']
+    )
+    account = frappe.get_doc({
+        'doctype': 'Account',
+        'company': company,
+        'account_name': 'VAT',
+        'parent_account': group_account,
+        'root_type': group_root_type or 'Liability',
+        'report_type': 'Balance Sheet',
+        'account_type': 'Tax',
+        'is_group': 0,
+    })
+    account.flags.ignore_links = True
+    account.flags.ignore_validate = True
+    account.flags.ignore_mandatory = True
+    account.insert(ignore_permissions=True, ignore_if_duplicate=True)
+    return account.name
 
 
 def get_tax_account(item_tax_template, fallback_account):
