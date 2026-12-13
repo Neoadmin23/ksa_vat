@@ -5,59 +5,30 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 
 
 def after_install():
-    """Create default KSA VAT Settings for Saudi companies on fresh installs."""
+    """Install the VAT workspace and invoice QR field."""
     make_custom_fields()
     ensure_setup_page()
     ensure_workspace()
     sync_accounting_workspace()
 
-    for company in frappe.get_all(
-        'Company',
-        filters={'country': 'Saudi Arabia'},
-        fields=['name', 'abbr']
-    ):
-        create_default_ksa_vat_setting(company.name, company.abbr)
+@frappe.whitelist(methods=['POST'])
+def run_setup(company, accounts):
+    frappe.only_for('System Manager')
+    doc = frappe.get_doc('Company', company)
+    doc.check_permission('write')
+    if doc.country != 'Saudi Arabia':
+        frappe.throw(frappe._('Select a Saudi Arabia company.'))
 
-
-def create_ksa_vat_setting(self, method):
-    """
-    On creation of first company. Creates KSA VAT Setting"""
-    # Validating if this is the first company for Saudi Arab
-    company_list = frappe.get_all('Company', {
-        'country': 'Saudi Arabia'
-    })
-
-    ksa_vat_setting = frappe.get_all('KSA VAT Setting', {
-        'company': self.name
-    })
-
-    if len(company_list) == 1 and len(ksa_vat_setting) == 0:
-        make_custom_fields()
-        create_default_ksa_vat_setting(self.name, self.abbr)
-
-
-@frappe.whitelist()
-def run_setup(company=None):
-    make_custom_fields()
-
-    if company:
-        company_doc = frappe.get_doc('Company', company)
-        create_default_ksa_vat_setting(company_doc.name, company_doc.abbr)
-    else:
-        for company_doc in frappe.get_all(
-            'Company',
-            filters={'country': 'Saudi Arabia'},
-            fields=['name', 'abbr']
-        ):
-            create_default_ksa_vat_setting(company_doc.name, company_doc.abbr)
-
-    frappe.db.commit()
+    frappe.db.get_value('Company', company, 'name', for_update=True)
+    if not frappe.db.exists('KSA VAT Setting', {'company': company}):
+        create_default_ksa_vat_setting(company, doc.abbr, frappe.parse_json(accounts))
     return get_setup_status(company)
 
 
 @frappe.whitelist()
 def get_setup_status(company=None):
-    companies = frappe.get_all(
+    frappe.only_for(['System Manager', 'Accounts Manager'])
+    companies = frappe.get_list(
         'Company',
         filters={'country': 'Saudi Arabia'},
         fields=['name', 'abbr']
@@ -75,75 +46,71 @@ def get_setup_status(company=None):
 
 
 def get_company_setup_status(company_doc):
-    default_tax_account = get_default_tax_account(company_doc.name, company_doc.abbr)
     setting_name = frappe.db.get_value('KSA VAT Setting', {'company': company_doc.name}, 'name')
     templates = []
 
     for row in get_setup_rows():
         item_tax_template = get_company_record_name(row['item_tax_template'], company_doc.abbr)
+        account = resolve_template_account(row, company_doc.name, item_tax_template)
         templates.append({
             'title': row['title'],
             'item_tax_template': item_tax_template,
-            'exists': frappe.db.exists('Item Tax Template', item_tax_template) is not None
+            'account': account,
+            'expected_account': row['account'],
+            'template_title': row['item_tax_template'],
+            'required': row['tax_rate'] == 15,
+            'exists': bool(account and frappe.db.exists('Item Tax Template', item_tax_template))
         })
 
     return {
         'company': company_doc.name,
         'abbr': company_doc.abbr,
-        'default_tax_account': default_tax_account,
+        'accounts_ready': bool(setting_name),
         'setting': setting_name,
         'templates': templates
     }
 
 
-def create_default_ksa_vat_setting(company, company_abbr):
-    if frappe.db.exists('KSA VAT Setting', {'company': company}):
-        return
+def create_default_ksa_vat_setting(company, company_abbr, accounts):
+    if not isinstance(accounts, dict):
+        frappe.throw(frappe._('Select VAT posting accounts.'))
 
-    default_tax_account = get_default_tax_account(company, company_abbr)
-    if not default_tax_account:
-        return
+    setting = frappe.get_doc({'doctype': 'KSA VAT Setting', 'company': company})
+    setting.check_permission('create')
+    account_filters = {'company': company, 'is_group': 0, 'disabled': 0, 'account_type': 'Tax'}
 
-    account_data = get_setup_data()
+    for row in get_setup_rows():
+        title = row['item_tax_template']
+        account = accounts.get(title)
+        if not account and row['tax_rate'] != 15:
+            continue
+        if not isinstance(account, str) or not frappe.db.exists(
+            'Account', {**account_filters, 'name': account}
+        ):
+            frappe.throw(frappe._('Select a valid VAT posting account for {0}.').format(row['title']))
 
-    ksa_vat_setting = frappe.get_doc({
-        'doctype': 'KSA VAT Setting',
-        'company': company
-    })
+        template = get_company_record_name(title, company_abbr)
+        if frappe.db.exists('Item Tax Template', template):
+            if resolve_template_account(row, company, template) != account:
+                frappe.throw(frappe._('Review existing Item Tax Template {0}.').format(template))
 
-    for data in account_data:
-        if data['type'] == 'Sales Account':
-            for row in data['accounts']:
-                item_tax_template, account = get_setting_row_links(
-                    row, company, company_abbr, default_tax_account
-                )
-                if not item_tax_template or not account:
-                    continue
+    for data in get_setup_data():
+        fieldname = {
+            'Sales Account': 'ksa_vat_sales_accounts',
+            'Purchase Account': 'ksa_vat_purchase_accounts',
+        }[data['type']]
+        for row in data['accounts']:
+            title = row['item_tax_template']
+            if title == 'KSA Excise 50%' or not accounts.get(title):
+                continue
+            account = accounts[title]
+            setting.append(fieldname, {
+                'title': row['title'],
+                'item_tax_template': ensure_item_tax_template(row, company, company_abbr, account),
+                'account': account,
+            })
 
-                ksa_vat_setting.append('ksa_vat_sales_accounts', {
-                    'title': row['title'],
-                    'item_tax_template': item_tax_template,
-                    'account': account
-                })
-
-        elif data['type'] == 'Purchase Account':
-            for row in data['accounts']:
-                item_tax_template, account = get_setting_row_links(
-                    row, company, company_abbr, default_tax_account
-                )
-                if not item_tax_template or not account:
-                    continue
-
-                ksa_vat_setting.append('ksa_vat_purchase_accounts', {
-                    'title': row['title'],
-                    'item_tax_template': item_tax_template,
-                    'account': account
-                })
-
-    if not ksa_vat_setting.ksa_vat_sales_accounts and not ksa_vat_setting.ksa_vat_purchase_accounts:
-        return
-
-    ksa_vat_setting.save()
+    setting.insert()
 
 
 def get_company_record_name(record_name, company_abbr):
@@ -161,7 +128,7 @@ def get_setup_rows():
     seen = set()
     for data in get_setup_data():
         for row in data['accounts']:
-            if row['item_tax_template'] in seen:
+            if row['item_tax_template'] == 'KSA Excise 50%' or row['item_tax_template'] in seen:
                 continue
 
             seen.add(row['item_tax_template'])
@@ -170,19 +137,7 @@ def get_setup_rows():
     return rows
 
 
-def get_setting_row_links(row, company, company_abbr, default_tax_account):
-    item_tax_template = ensure_item_tax_template(row, company, company_abbr, default_tax_account)
-    if not frappe.db.exists('Item Tax Template', item_tax_template):
-        return None, None
-
-    account = get_tax_account(item_tax_template, default_tax_account)
-    if not frappe.db.exists('Account', account):
-        return None, None
-
-    return item_tax_template, account
-
-
-def ensure_item_tax_template(row, company, company_abbr, default_tax_account):
+def ensure_item_tax_template(row, company, company_abbr, account):
     item_tax_template = get_company_record_name(row['item_tax_template'], company_abbr)
     if frappe.db.exists('Item Tax Template', item_tax_template):
         return item_tax_template
@@ -192,7 +147,7 @@ def ensure_item_tax_template(row, company, company_abbr, default_tax_account):
         'title': row['item_tax_template'],
         'company': company,
         'taxes': [{
-            'tax_type': default_tax_account,
+            'tax_type': account,
             'tax_rate': row.get('tax_rate', 0)
         }]
     })
@@ -211,89 +166,31 @@ def set_zatca_tax_category(tax_template, tax_category):
         tax_template.zatca_tax_category = tax_category
 
 
-def get_default_tax_account(company, company_abbr):
-    # Resolve the "Duties and Taxes" group account (account_number is only
-    # populated on the "Standard with Numbers" chart, so fall back to name).
-    group_account = frappe.db.get_value('Account', {
+def resolve_template_account(row, company, template_name):
+    eligible_accounts = {
         'company': company,
-        'account_number': '2300',
-        'account_name': 'Duties and Taxes'
-    }, 'name')
-
-    if not group_account:
-        group_account = frappe.db.get_value('Account', {
-            'company': company,
-            'account_name': 'Duties and Taxes'
-        }, 'name')
-
-    if not group_account:
-        group_account = frappe.db.get_value('Account', {
-            'name': ['like', f'%Duties and Taxes%{company_abbr}'],
-            'is_group': 1
-        }, 'name')
-
-    if not group_account:
-        return None
-
-    # "Duties and Taxes" is a group account, which cannot be used as a tax_type
-    # in an Item Tax Template. Prefer an existing leaf account under it whose
-    # type is acceptable for an Item Tax Template.
-    allowed_types = ['Tax', 'Chargeable', 'Income Account', 'Expense Account',
-                    'Expenses Included In Valuation']
-    leaf_accounts = frappe.get_all('Account', filters={
-        'company': company,
-        'parent_account': group_account,
-        'is_group': 0
-    }, fields=['name', 'account_type'])
-    for la in leaf_accounts:
-        if la.account_type in allowed_types:
-            return la.name
-
-    # Fall back to a "VAT" account created earlier under this group (even if
-    # its type needs correcting).
-    vat_account = frappe.db.get_value('Account', {
-        'company': company,
-        'parent_account': group_account,
-        'account_name': 'VAT',
-        'is_group': 0
-    }, 'name')
-    if vat_account:
-        # Ensure it has an acceptable type.
-        frappe.db.set_value('Account', vat_account, 'account_type', 'Tax')
-        return vat_account
-
-    # No leaf account exists (e.g. on the plain "Standard" chart): create one.
-    group_root_type, _ = frappe.db.get_value(
-        'Account', group_account, ['root_type', 'account_type']
-    )
-    account = frappe.get_doc({
-        'doctype': 'Account',
-        'company': company,
-        'account_name': 'VAT',
-        'parent_account': group_account,
-        'root_type': group_root_type or 'Liability',
-        'report_type': 'Balance Sheet',
-        'account_type': 'Tax',
         'is_group': 0,
-    })
-    account.flags.ignore_links = True
-    account.flags.ignore_validate = True
-    account.flags.ignore_mandatory = True
-    account.insert(ignore_permissions=True, ignore_if_duplicate=True)
-    return account.name
+        'disabled': 0,
+        'account_type': 'Tax',
+    }
 
+    if frappe.db.exists('Item Tax Template', template_name):
+        template = frappe.get_doc('Item Tax Template', template_name)
+        if template.company != company or template.disabled or len(template.taxes) != 1:
+            return None
 
-def get_tax_account(item_tax_template, fallback_account):
-    tax_account = frappe.db.get_value(
-        'Item Tax Template Detail',
-        {'parent': item_tax_template},
-        'tax_type'
+        if template.taxes[0].tax_rate != row['tax_rate']:
+            return None
+        account = template.taxes[0].tax_type
+        return account if frappe.db.exists('Account', {**eligible_accounts, 'name': account}) else None
+
+    accounts = frappe.get_all(
+        'Account',
+        filters={**eligible_accounts, 'account_name': row['account']},
+        pluck='name',
+        limit_page_length=2,
     )
-
-    if tax_account:
-        return tax_account
-
-    return fallback_account
+    return accounts[0] if len(accounts) == 1 else None
 
 
 def ensure_workspace():
