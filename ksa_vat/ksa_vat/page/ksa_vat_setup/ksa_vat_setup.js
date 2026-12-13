@@ -70,6 +70,7 @@ class KSAVATSetup {
 				options: "Company",
 				fieldname: "company",
 				label: __("Company"),
+				change: () => this.load_status(),
 				get_query: () => ({ filters: { country: "Saudi Arabia" } })
 			},
 			render_input: true
@@ -91,22 +92,55 @@ class KSAVATSetup {
 	}
 
 	run_setup() {
-		frappe.call({
-			method: "ksa_vat.ksa_vat.setup.operations.setup_ksa_vat_setting.run_setup",
-			args: { company: this.company_field.get_value() },
-			freeze: true,
-			freeze_message: __("Creating KSA VAT setup"),
-			callback: (r) => {
-				this.status = r.message || {};
-				this.render_status();
-				frappe.show_alert({ message: __("KSA VAT setup checked"), indicator: "green" });
-			}
+		const company = this.status?.companies?.find(
+			(entry) => entry.company === this.company_field.get_value()
+		);
+		if (!company) {
+			frappe.msgprint(__("Select a company."));
+			return;
+		}
+		if (company.setting) {
+			frappe.set_route("Form", "KSA VAT Setting", company.setting);
+			return;
+		}
+
+		const fields = company.templates.map((row, index) => ({
+			fieldname: `account_${index}`,
+			label: __(row.title),
+			fieldtype: "Link",
+			options: "Account",
+			reqd: row.required,
+			default: row.account,
+			get_query: () => ({
+				filters: { company: company.company, is_group: 0, disabled: 0, account_type: "Tax" }
+			})
+		}));
+		const dialog = new frappe.ui.Dialog({
+			title: __("Select VAT Accounts"),
+			fields,
+			primary_action_label: __("Save and Create Setup"),
+			primary_action: (values) => frappe.call({
+				method: "ksa_vat.ksa_vat.setup.operations.setup_ksa_vat_setting.run_setup",
+				args: {
+					company: company.company,
+					accounts: Object.fromEntries(company.templates.map(
+						(row, index) => [row.template_title, values[fields[index].fieldname]]
+					))
+				},
+				btn: dialog.get_primary_btn(),
+				freeze: true,
+				callback: () => {
+					dialog.hide();
+					this.load_status();
+				}
+			})
 		});
+		dialog.show();
 	}
 
 	render_status() {
 		const companies = this.status.companies || [];
-		const company = companies[0];
+		const company = companies.find((entry) => entry.company === this.company_field.get_value());
 
 		this.body.find(".ksa-vat-qr").html(this.badge(this.status.qr_code_field) + " " + __("Sales Invoice QR field"));
 		this.body.find(".ksa-vat-workspace").html(this.badge(this.status.workspace) + " " + __("KSA VAT workspace"));
@@ -118,15 +152,14 @@ class KSAVATSetup {
 		}
 
 		this.body.find(".ksa-vat-account").html(
-			company.default_tax_account
-				? `${this.badge(true)} ${frappe.utils.escape_html(company.default_tax_account)}`
-				: `${this.badge(false)} ${__("Duties and Taxes account not found")}`
+			this.badge(company.accounts_ready) + " " + __("Review posting accounts or open the existing KSA VAT Setting.")
 		);
 
 		const rows = (company.templates || []).map((row) => `
 			<tr>
 				<td>${frappe.utils.escape_html(row.title)}</td>
 				<td>${frappe.utils.escape_html(row.item_tax_template)}</td>
+				<td>${frappe.utils.escape_html(row.account || "")}</td>
 				<td>${this.badge(row.exists)}</td>
 			</tr>
 		`).join("");
@@ -135,7 +168,7 @@ class KSAVATSetup {
 			<div><b>${frappe.utils.escape_html(company.company)}</b> (${frappe.utils.escape_html(company.abbr)})</div>
 			<div class="ksa-vat-muted">${__("KSA VAT Setting")}: ${company.setting ? frappe.utils.escape_html(company.setting) : __("Not created")}</div>
 			<table class="ksa-vat-table">
-				<thead><tr><th>${__("Purpose")}</th><th>${__("Item Tax Template")}</th><th>${__("Status")}</th></tr></thead>
+				<thead><tr><th>${__("Purpose")}</th><th>${__("Item Tax Template")}</th><th>${__("VAT Account")}</th><th>${__("Status")}</th></tr></thead>
 				<tbody>${rows}</tbody>
 			</table>
 			<div class="ksa-vat-actions">
